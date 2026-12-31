@@ -12,6 +12,14 @@ from typing import Optional
 
 # Verified 2026-11-03. Do not mark these as connected.
 CATALOG = {
+    "local": {
+        "repo": "bundled:jarvis/adapt/local_mcp_server.py",
+        "status": "official",
+        "transport": "stdio",
+        "env": [],
+        "allow": ["ping", "echo"],
+        "write_tools": ["write_note"],
+    },
     "github": {
         "repo": "https://github.com/github/github-mcp-server",
         "status": "official",

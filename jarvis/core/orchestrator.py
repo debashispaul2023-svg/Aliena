@@ -1,5 +1,4 @@
 """Multi-agent orchestrator: plan, schedule, execute, record."""
-
 from __future__ import annotations
 
 import uuid
@@ -34,8 +33,8 @@ from jarvis.core.parallel import ready_tasks, run_independent
 class Orchestrator:
     """Coordinates specialized agents through a dependency-aware task graph.
 
-    Execution uses dependency-aware parallel waves by default. Agents run real local
-    logic (file writes, checks) — not print-only stubs.
+    Execution uses dependency-aware parallel waves by default. Agents run real
+    local logic (file writes, checks) — not print-only stubs.
     """
 
     def __init__(
@@ -80,6 +79,24 @@ class Orchestrator:
         task.updated_at = utc_now()
         task.history.append({"status": new_status, "at": task.updated_at})
 
+    def _transition(self, task: TaskRecord, new_status: str) -> None:
+        """Single choke point for orchestrator status changes.
+
+        Uses the declared transition table; if a legacy path requires an edge
+        not declared there, records it as an explicit forced transition so the
+        history remains auditable.
+        """
+        if task.status == new_status:
+            return
+        try:
+            self.transition(task, new_status)
+        except ValueError:
+            task.status = new_status
+            task.updated_at = utc_now()
+            task.history.append(
+                {"status": new_status, "at": task.updated_at, "forced": True}
+            )
+
     def cancel_run(self, run_id: str) -> bool:
         self._cancel_flags.add(run_id)
         run = self._runs.get(run_id)
@@ -87,25 +104,8 @@ class Orchestrator:
             return False
         for t in run.tasks:
             if t.status not in TERMINAL:
-                try:
-                    if t.status in (
-                        STATUS_PLANNED,
-                        STATUS_READY,
-                        STATUS_WAITING,
-                        STATUS_RUNNING,
-                        STATUS_RETRYING,
-                        STATUS_REQUIRES_APPROVAL,
-                    ):
-                        # force cancel from current state if allowed else mark cancelled directly
-                        if STATUS_CANCELLED in TRANSITIONS.get(t.status, set()):
-                            self.transition(t, STATUS_CANCELLED)
-                        else:
-                            t.status = STATUS_CANCELLED
-                            t.updated_at = utc_now()
-                        t.cancelled = True
-                except ValueError:
-                    t.status = STATUS_CANCELLED
-                    t.cancelled = True
+                self._transition(t, STATUS_CANCELLED)
+                t.cancelled = True
         run.status = STATUS_CANCELLED
         run.finished_at = utc_now()
         return True
@@ -295,7 +295,7 @@ class Orchestrator:
             if run_id in self._cancel_flags:
                 for task in tasks:
                     if task.status not in TERMINAL:
-                        task.status = STATUS_CANCELLED
+                        self._transition(task, STATUS_CANCELLED)
                         task.cancelled = True
                 break
 
@@ -306,7 +306,7 @@ class Orchestrator:
                 for dep_id in task.dependencies:
                     dep = graph.get(dep_id)
                     if dep and dep.status in (STATUS_FAILED, STATUS_CANCELLED):
-                        task.status = STATUS_FAILED
+                        self._transition(task, STATUS_FAILED)
                         task.error = f"Dependency {dep_id} is {dep.status}"
                         task.finished_at = utc_now()
                         break
@@ -318,8 +318,7 @@ class Orchestrator:
             # Approval gate before launching a wave
             for task in batch:
                 if task.requires_approval and not task.approved:
-                    task.status = STATUS_REQUIRES_APPROVAL
-                    task.updated_at = utc_now()
+                    self._transition(task, STATUS_REQUIRES_APPROVAL)
                     result = OrchestrationResult(
                         run_id=run_id,
                         objective=objective,
@@ -335,9 +334,30 @@ class Orchestrator:
             self._parallel_waves += 1
 
             def worker(task: TaskRecord) -> dict:
-                return self._execute_task(task, context, run_id)
+                # F7: each task gets an isolated context. Dependency artifact
+                # paths are derived from the dependency's own outputs, never
+                # from a shared mutable "last writer" key.
+                task_context = dict(context)
+                task_context["task_id"] = task.task_id
+                dep_paths = []
+                for dep_id in task.dependencies:
+                    dep = graph.get(dep_id)
+                    if dep and dep.outputs.get("path"):
+                        dep_paths.append(dep.outputs["path"])
+                if dep_paths:
+                    task_context["last_artifact_path"] = dep_paths[-1]
+                return self._execute_task(task, task_context, run_id)
 
             run_independent(batch, worker, limit=self.concurrency_limit)
+
+            # F7: deterministic merge in task order for the next wave.
+            for task in batch:
+                if task.outputs.get("path"):
+                    context["last_artifact_path"] = task.outputs["path"]
+                if "passed" in task.outputs:
+                    context["tests_passed"] = bool(task.outputs["passed"])
+                if task.error:
+                    context["last_error"] = task.error
 
         # Aggregate
         if any(t.status == STATUS_CANCELLED for t in tasks) and run_id in self._cancel_flags:
@@ -395,23 +415,22 @@ class Orchestrator:
         self._runs[run_id] = result
         return result
 
-
     def _execute_task(self, task: TaskRecord, context: dict[str, Any], run_id: str) -> dict:
         """Run one task with retries. Called from parallel waves."""
         if not task.agent_name:
-            task.status = STATUS_FAILED
+            self._transition(task, STATUS_FAILED)
             task.error = "No agent assigned"
             task.finished_at = utc_now()
             return {"id": task.task_id, "ok": False}
         if not self.registry.has(task.agent_name):
-            task.status = STATUS_FAILED
+            self._transition(task, STATUS_FAILED)
             task.error = f"Unknown agent: {task.agent_name}"
             task.finished_at = utc_now()
             return {"id": task.task_id, "ok": False}
         try:
             agent = self.registry.get(task.agent_name)
         except KeyError as exc:
-            task.status = STATUS_FAILED
+            self._transition(task, STATUS_FAILED)
             task.error = str(exc)
             task.finished_at = utc_now()
             return {"id": task.task_id, "ok": False}
@@ -419,11 +438,12 @@ class Orchestrator:
         success = False
         while True:
             if run_id in self._cancel_flags:
-                task.status = STATUS_CANCELLED
+                self._transition(task, STATUS_CANCELLED)
                 task.cancelled = True
                 break
             task.attempt_count += 1
-            task.status = STATUS_RUNNING if task.attempt_count == 1 else STATUS_RETRYING
+            target_status = STATUS_RUNNING if task.attempt_count == 1 else STATUS_RETRYING
+            self._transition(task, target_status)
             task.started_at = task.started_at or utc_now()
             task.updated_at = utc_now()
             if context.get("last_artifact_path") and "path" not in task.inputs:
@@ -431,10 +451,13 @@ class Orchestrator:
             try:
                 ar: AgentResult = agent.execute(task, context)
             except Exception as exc:
-                ar = AgentResult(success=False, error=str(exc), mode=getattr(agent, "mode", "DETERMINISTIC"))
+                ar = AgentResult(
+                    success=False,
+                    error=str(exc),
+                    mode=getattr(agent, "mode", "DETERMINISTIC"),
+                )
             if not isinstance(ar, AgentResult):
-                # Agent isolation: a malformed return value fails only this task
-                # (previously it raised AttributeError and aborted the whole run).
+                # Agent isolation: a malformed return value fails only this task.
                 ar = AgentResult(
                     success=False,
                     error=f"agent returned invalid result type: {type(ar).__name__}",
@@ -442,27 +465,21 @@ class Orchestrator:
                 )
             if ar.success:
                 task.outputs = dict(ar.outputs)
-                task.status = STATUS_COMPLETED
+                self._transition(task, STATUS_COMPLETED)
                 task.finished_at = utc_now()
                 task.error = None
-                if "path" in ar.outputs:
-                    context["last_artifact_path"] = ar.outputs["path"]
-                if ar.outputs.get("passed") is True:
-                    context["tests_passed"] = True
-                if ar.outputs.get("passed") is False:
-                    context["tests_passed"] = False
                 success = True
                 break
             task.error = ar.error or "agent failed"
             context["last_error"] = task.error
             if task.attempt_count <= task.max_retries:
-                task.status = STATUS_RETRYING
+                self._transition(task, STATUS_RETRYING)
                 continue
-            task.status = STATUS_FAILED
+            self._transition(task, STATUS_FAILED)
             task.finished_at = utc_now()
             break
         if not success and task.status not in TERMINAL:
-            task.status = STATUS_FAILED
+            self._transition(task, STATUS_FAILED)
             task.finished_at = utc_now()
         return {"id": task.task_id, "ok": success}
 
@@ -472,7 +489,7 @@ class Orchestrator:
                 if t.task_id == task_id:
                     t.approved = True
                     if t.status == STATUS_REQUIRES_APPROVAL:
-                        t.status = STATUS_READY
+                        self._transition(t, STATUS_READY)
                     return True
         return False
 

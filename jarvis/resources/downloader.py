@@ -22,6 +22,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from jarvis.resources.safety import check_url, is_private_or_local as _safety_is_private
+
 # Default max size: 50 MiB (configurable)
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 CHUNK_SIZE = 64 * 1024
@@ -137,33 +139,8 @@ def resolve_under_root(root: Path, relative: str | Path) -> Path:
 # ---------------------------------------------------------------------------
 
 def _is_private_or_local(host: str) -> bool:
-    """Return True if host resolves to loopback/private/link-local/unspecified."""
-    if not host:
-        return True
-    host_l = host.lower().strip("[]")
-    if host_l in {"localhost", "0.0.0.0"}:
-        return True
-    try:
-        infos = socket.getaddrinfo(host_l, None)
-    except socket.gaierror:
-        # Unresolvable — treat as unsafe for SSRF purposes
-        return True
-    for info in infos:
-        ip_str = info[4][0]
-        try:
-            ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
-            return True
-    return False
+    """Delegate to the single canonical DNS-aware policy."""
+    return _safety_is_private(host)
 
 
 def validate_url(
@@ -171,27 +148,26 @@ def validate_url(
     *,
     allow_private: bool = False,
 ) -> str:
-    """Validate scheme, reject credentials and (by default) private targets."""
-    if not url or not isinstance(url, str):
+    """Validate via the canonical policy; preserve historical error codes."""
+    reason = check_url(url, allow_private=allow_private)
+    if reason is None:
+        return url.strip()
+    if reason == "invalid_url":
         raise DownloadError("Empty or invalid URL", code="invalid_url")
-    parsed = urlparse(url.strip())
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ALLOWED_SCHEMES:
+    if reason == "bad_scheme":
         raise DownloadError(
-            f"Unsupported URL scheme: {scheme or '(none)'}",
+            f"Unsupported URL scheme: {(urlparse(url).scheme or '(none)')}",
             code="bad_scheme",
         )
-    if parsed.username or parsed.password:
-        raise DownloadError("URLs with embedded credentials are not allowed", code="credentials_in_url")
-    host = parsed.hostname or ""
-    if not host:
-        raise DownloadError("URL missing host", code="invalid_url")
-    if not allow_private and _is_private_or_local(host):
+    if reason == "credentials_in_url":
         raise DownloadError(
-            f"Refusing download from private/local host: {host}",
-            code="private_host",
+            "URLs with embedded credentials are not allowed",
+            code="credentials_in_url",
         )
-    return url.strip()
+    raise DownloadError(
+        f"Refusing download from private/local host: {urlparse(url).hostname or ''}",
+        code="private_host",
+    )
 
 
 # Simple magic-byte signatures for optional type checks

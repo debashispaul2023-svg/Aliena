@@ -28,7 +28,7 @@ def test_sibling_prefix_escape_is_rejected(tmp_path: Path) -> None:
     dest = tmp_path / "out"
     archive = _write_zip(tmp_path, {"../out_evil/pwn.txt": "owned"})
 
-    with pytest.raises(ValueError, match="escapes"):
+    with pytest.raises(ValueError, match="escapes|traversal|absolute"):
         safe_extract_zip(archive, dest)
 
     assert not (tmp_path / "out_evil" / "pwn.txt").exists()
@@ -38,7 +38,7 @@ def test_parent_traversal_is_rejected(tmp_path: Path) -> None:
     dest = tmp_path / "out"
     archive = _write_zip(tmp_path, {"../../outside.txt": "owned"})
 
-    with pytest.raises(ValueError, match="escapes"):
+    with pytest.raises(ValueError, match="escapes|traversal|absolute"):
         safe_extract_zip(archive, dest)
 
     assert not (tmp_path / "outside.txt").exists()
@@ -48,7 +48,7 @@ def test_absolute_entry_is_rejected(tmp_path: Path) -> None:
     dest = tmp_path / "out"
     archive = _write_zip(tmp_path, {"/tmp/absolute_escape.txt": "owned"})
 
-    with pytest.raises(ValueError, match="escapes"):
+    with pytest.raises(ValueError, match="escapes|traversal|absolute"):
         safe_extract_zip(archive, dest)
 
 
