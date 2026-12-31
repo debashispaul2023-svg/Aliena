@@ -44,8 +44,10 @@ def safe_extract_zip(archive: Path, dest: Path) -> list[str]:
             raise ValueError("archive has too many files")
         for info in infos:
             target = (dest / info.filename).resolve()
-            if not str(target).startswith(str(root)):
-                raise ValueError(f"archive path escapes: {info.filename}")
+            try:
+                target.relative_to(root)
+            except ValueError as exc:
+                raise ValueError(f"archive path escapes: {info.filename}") from exc
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
